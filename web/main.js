@@ -1,5 +1,9 @@
 // 서버가 하던 일(/translate, /glossary)을 브라우저 안에서 대신한다. 화면 코드는 PC 버전과 같다.
+import './wasm-memory.js';
 import { PaddleOCR } from '@paddleocr/paddleocr-js';
+
+// 휴대폰은 메모리가 작다. 한 번만, 작게 읽고, 인식 엔진과 번역 프로그램을 동시에 올리지 않는다
+const phone = matchMedia('(pointer: coarse)').matches;
 
 const python = new Worker('./py-worker.js');
 const calls = new Map();
@@ -28,6 +32,7 @@ function engine(source) {
     textDetectionModelName: 'PP-OCRv5_mobile_det',
     textRecognitionModelName: korean ? 'korean_PP-OCRv5_mobile_rec' : 'PP-OCRv5_mobile_rec',
     worker: true,
+    ...(phone && { textRecognitionBatchSize: 1 }),
     ortOptions: { backend: 'wasm', wasmPaths: `https://cdn.jsdelivr.net/npm/onnxruntime-web@${__ORT__}/dist/`, numThreads: 1 },
   }).catch(error => { delete engines[korean]; throw error; });
 }
@@ -60,21 +65,30 @@ async function translate(file, source, target) {
   step(1, label, 12);
   let ready = 0;
   const tick = promise => promise.then(value => { step(++ready * 12, label, 25); return value; });
-  const [ocr] = await Promise.all([tick(engine(source)), tick(ask({ type: 'load' }))]);
+  const reader = tick(engine(source));
+  if (!phone) await Promise.all([reader, tick(ask({ type: 'load' }))]);
+  const ocr = await reader;
   const image = await createImageBitmap(file);
   // app.py 의 ocr() 과 같은 크기, 같은 순서로 두 번 읽는다
-  const scales = Math.max(image.width, image.height) < 2500 ? [1.5, 1] : [1];
+  const long = Math.max(image.width, image.height);
+  const scales = phone ? [Math.min(1, 2000 / long)] : long < 2500 ? [1.5, 1] : [1];
   const found = [], known = [];
   for (const [i, scale] of scales.entries()) {
     step(25 + i * 20, `글자를 읽는 중… (${i + 1}/${scales.length})`, 45 + i * 20);
     const page = scaled(image, scale);
     cover(page, known, scale); // 이미 읽은 줄을 가려 두 번째 읽기를 빠르게 한다 (app.py 와 같다)
     const [result] = await ocr.predict(page, {
-      textDetLimitType: 'min', textDetLimitSideLen: 736, textDetMaxSideLimit: 4000,
+      textDetLimitType: 'min', textDetLimitSideLen: 736, textDetMaxSideLimit: phone ? 2000 : 4000,
       textDetThresh: 0.3, textDetBoxThresh: 0.5, textDetUnclipRatio: 1.6, textRecScoreThresh: 0.5,
     });
-    found.push(result.items.map(item => [item.text, item.poly]));
-    known.push(...found[i].map(([, poly]) => poly.map(([x, y]) => [x / scale, y / scale])));
+    // 원본 픽셀 좌표로 넘긴다. 읽은 크기에 맞추는 일은 web_main.py 가 한다
+    found.push(result.items.map(item => [item.text, item.poly.map(([x, y]) => [x / scale, y / scale])]));
+    known.push(...found[i].map(([, box]) => box));
+    page.width = 0; // 다 쓴 그림의 메모리를 바로 돌려준다
+  }
+  if (phone) {
+    await ocr.dispose();
+    delete engines[source === 'ko'];
   }
   step(65, '번역하는 중…', 80);
   // 화면에 그리는 픽셀과 지우는 픽셀이 같도록 브라우저가 푼 그림을 PNG 로 넘긴다
@@ -101,7 +115,8 @@ window.fetch = async (input, options) => {
   } catch (error) {
     progress = {};
     console.error(error);
-    return reply(400, JSON.stringify({ error: error.message }));
+    const advice = /memory/i.test(error.message) ? ' 다른 앱을 닫고, 사파리나 크롬에서 다시 열어 주세요.' : '';
+    return reply(400, JSON.stringify({ error: error.message + advice }));
   }
   return real(input, options);
 };

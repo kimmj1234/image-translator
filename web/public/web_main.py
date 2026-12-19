@@ -1,4 +1,5 @@
 """웹에서 app.py 를 그대로 쓰기 위한 연결부. 글자 인식 결과는 자바스크립트가 주고, 번역 요청은 브라우저로 보낸다."""
+import io
 import json
 import os
 import re
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 os.environ["APPDATA"] = "/data"  # app 을 불러오기 전에 정해야 용어집 위치가 된다
 
 import app
+from PIL import Image
 results = []
 
 
@@ -38,9 +40,14 @@ def tidy(found):
     return lines
 
 
+width = [1]  # 원본 그림의 너비
+
+
 def engine(source):
-    def read(image):  # app.ocr 이 부르는 순서대로 미리 읽어 둔 결과를 준다
-        found = tidy(results.pop(0))
+    def read(image):  # app.ocr 이 부르는 순서대로 미리 읽어 둔 결과를 준다 (휴대폰은 한 번만 읽는다)
+        scale = image.width / width[0]
+        found = tidy(results.pop(0)) if results else []
+        found = [[text, [[x * scale, y * scale] for x, y in box]] for text, box in found]
         if not found:
             return SimpleNamespace(txts=None, boxes=None)
         return SimpleNamespace(txts=[f[0] for f in found], boxes=[f[1] for f in found])
@@ -90,6 +97,7 @@ def restore(glossary):
 def translate_image(png, source, target, found, glossary):
     restore(glossary)
     results[:] = json.loads(found)
+    width[0] = Image.open(io.BytesIO(bytes(png.to_py()))).width
     return json.dumps(app.process(bytes(png.to_py()), source, target), ensure_ascii=False)
 
 

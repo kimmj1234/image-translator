@@ -53,6 +53,21 @@
   .row:focus-within { background:var(--soft); }
   .row span { color:var(--sub); font-size:13px; overflow-wrap:anywhere; }
   .row input { width:100%; padding:6px 10px; }
+  @media (max-width:600px) {
+    .wrap { padding:16px 12px 32px; }
+    header { margin-bottom:12px; }
+    select, input[type=text], button, .btn { font-size:16px; min-height:44px; } /* 16px 미만이면 아이폰이 화면을 확대한다 */
+    .bar { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; padding:12px; }
+    .bar > span { display:none; }
+    .bar label:has(select) { flex-direction:column; align-items:stretch; gap:4px; font-size:12px; }
+    .bar .btn, .bar button { display:flex; align-items:center; justify-content:center; }
+    .bar [hidden] { display:none; }
+    #go, .bar:has(#paste[hidden]) .btn { grid-column:1 / -1; }
+    .bar label:has(#original) { justify-content:center; min-height:44px; }
+    .bar label:has(#original), #save { order:1; } /* 열기·붙여넣기를 한 줄에 */
+    .view { padding:6px; }
+    .row { grid-template-columns:1fr; gap:4px; padding:6px 8px; }
+  }
   @media (max-width:860px) { main { grid-template-columns:1fr; } .side { position:static; max-height:60vh; } }
   @media (prefers-reduced-motion:reduce) { * { animation-duration:2s !important; transition:none !important; } }
 </style>

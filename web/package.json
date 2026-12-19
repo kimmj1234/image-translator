@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node prepare.js && vite build"
+    "build": "node memory.test.js && node prepare.js && vite build && node shim.js"
   },
   "dependencies": {
     "@paddleocr/paddleocr-js": "^0.4.2"
