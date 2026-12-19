@@ -436,6 +436,11 @@ def lookup(text, terms):
         close = difflib.get_close_matches(text, terms, 1, 0.75)
         if close:
             return terms[close[0]]
+    # 검수해 둔 긴 문장은 글자를 몇 개 잘못 읽어도 찾는다. 숫자가 다르면 다른 뜻이라 쓰지 않는다
+    if len(text) >= 10:
+        for close in difflib.get_close_matches(text, [t for t in terms if len(t) >= 10], 3, 0.85):
+            if re.findall(r"\d+", close) == re.findall(r"\d+", text):
+                return terms[close]
     return None
 
 
@@ -607,6 +612,9 @@ def check():
     assert fix_misreads("ゲ一ムのレべル フ0スト") == "ゲームのレベル フロスト" and fix_misreads("一度に") == "一度に"
     names = {"ネビュラパープル": "네뷸라 퍼플", "フロスト": "프로스트"}
     assert lookup("ネビラパーブル", names) == "네뷸라 퍼플" and lookup("ブルーベリー", names) is None
+    sentence = {"グレンマートで1日20こまで": "하루 20개"}
+    assert lookup("グレンマートで1日20ニまで", sentence) == "하루 20개"
+    assert lookup("グレンマートで1日30こまで", sentence) is None
     with tempfile.TemporaryDirectory() as d:
         GLOSSARY = Path(d) / "sub" / "g.json"
         remember("ko", "夢幻", "내 번역")
