@@ -5,6 +5,7 @@
 ## 받기 / 쓰기
 
 - 웹 (설치 없음): https://kimmj1234.github.io/image-translator/
+- 아이폰: 사파리로 웹 주소를 열고, 공유 버튼 → 홈 화면에 추가
 - 안드로이드: https://github.com/kimmj1234/image-translator/releases/latest/download/ImageTranslator.apk
   (설치할 때 "출처를 알 수 없는 앱"을 한 번 허용)
 - 윈도우 exe: https://github.com/kimmj1234/image-translator/releases/latest/download/ImageTranslator.exe

@@ -105,3 +105,37 @@ window.fetch = async (input, options) => {
   }
   return real(input, options);
 };
+
+// 휴대폰(아이폰 포함)에서는 키보드 대신 버튼과 공유 창을 쓴다. file, target, run 은 화면(index.html)의 것이다
+if (matchMedia('(pointer: coarse)').matches) {
+  const $ = id => document.getElementById(id);
+  const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  document.querySelector('.drop b').textContent = '눌러서 사진을 고르세요';
+  document.querySelector('.drop span:not(.icon)').textContent = installed ? '복사한 이미지는 위의 붙여넣기를 누르세요'
+    : /iPhone|iPad/.test(navigator.userAgent) ? '앱처럼 쓰려면: 공유 버튼 → 홈 화면에 추가' : '앱처럼 쓰려면: 메뉴 → 홈 화면에 추가';
+
+  if (navigator.clipboard?.read) {
+    $('paste').hidden = false;
+    $('paste').onclick = async () => {
+      if ($('go').disabled) return;
+      try {
+        for (const item of await navigator.clipboard.read()) {
+          const type = item.types.find(t => t.startsWith('image/'));
+          if (!type) continue;
+          file = new File([await item.getType(type)], 'clipboard.png', { type });
+          return run();
+        }
+      } catch { /* 붙여넣기를 허용하지 않은 경우 */ }
+      $('status').textContent = '복사된 이미지가 없습니다.';
+    };
+  }
+
+  const download = $('save').onclick;
+  $('save').onclick = () => {
+    // 공유 창은 누른 직후에만 열리므로, 기다리지 않는 toDataURL 로 파일을 만든다
+    const bytes = Uint8Array.from(atob($('canvas').toDataURL('image/png').split(',')[1]), c => c.charCodeAt(0));
+    const picture = new File([bytes], file.name.replace(/\.\w+$/, '') + `_${target}.png`, { type: 'image/png' });
+    if (!navigator.canShare?.({ files: [picture] })) return download();
+    navigator.share({ files: [picture] }).catch(error => { if (error.name !== 'AbortError') download(); });
+  };
+}

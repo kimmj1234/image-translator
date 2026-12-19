@@ -104,9 +104,9 @@ const $ = id => document.getElementById(id);
 const ctx = $('canvas').getContext('2d', { willReadFrequently: true });
 let file, img, lines = [], target;
 
-const android = window.Android;
+const android = window.Android; // 안드로이드 앱 안에서만 있다
 // 화면이 열려 있는 동안 PC 프로그램이 꺼지지 않게 알린다
-setInterval(() => fetch('/ping').catch(() => {}), 20000); // 안드로이드 앱 안에서만 있다
+setInterval(() => fetch('/ping').catch(() => {}), 20000);
 if (android) {
   $('paste').hidden = false;
   document.querySelector('.drop b').textContent = '눌러서 사진을 고르세요';

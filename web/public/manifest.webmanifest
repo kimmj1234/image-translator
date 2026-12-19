@@ -1,0 +1,12 @@
+{
+  "name": "이미지 번역기",
+  "short_name": "이미지 번역기",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#111218",
+  "theme_color": "#5B5BD6",
+  "icons": [
+    { "src": "icon-180.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
