@@ -71,6 +71,13 @@ def translate(text, source, target):
         time.sleep(wait)
 
 
+def report(percent=0, stage="", upto=None):
+    from js import postMessage  # 브라우저에만 있다
+
+    postMessage(json.dumps([percent, stage, upto or percent], ensure_ascii=False))
+
+
+app.report = report
 app.engine = engine
 app.translate = translate
 

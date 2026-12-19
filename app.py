@@ -34,6 +34,7 @@ MAX_BYTES = 30 * 1024 * 1024
 lock = threading.Lock()
 ocr_lock = threading.Lock()
 engines = {}
+progress = {"percent": 0, "next": 0, "stage": ""}  # 화면의 진행 막대가 읽어 간다
 idle = 0  # 화면에서 소식이 없던 10초의 횟수
 
 
@@ -45,6 +46,11 @@ def version():
 def newer(latest, current):
     parts = lambda v: [int(x) for x in v.lstrip("v").split(".")]
     return parts(latest) > parts(current)
+
+
+def report(percent=0, stage="", upto=None):
+    """지금 몇 %이고, 이 단계가 끝나면 몇 %인지 남긴다."""
+    progress.update(percent=percent, next=upto or percent, stage=stage)
 
 
 def alert(text):
@@ -178,7 +184,9 @@ def ocr(data, source):
     scale = 1.5 if max(width, height) < 2500 else 1  # 작은 글씨는 키워서 읽는 편이 정확하다
     lines = []
     # 한 크기에서 통째로 놓치는 줄이 있어, 원본 크기로 한 번 더 읽어 빠진 줄만 더한다
-    for scale in dict.fromkeys((scale, 1)):
+    scales = list(dict.fromkeys((scale, 1)))
+    for i, scale in enumerate(scales):
+        report(5 + i * 30, f"글자를 읽는 중… ({i + 1}/{len(scales)})", 35 + i * 30)
         large = image.resize((round(width * scale), round(height * scale)), Image.LANCZOS) if scale != 1 else image
         if lines:  # 이미 읽은 줄은 바탕색으로 가려서, 다시 읽는 시간을 없앤다
             large = large.copy()
@@ -279,7 +287,7 @@ def erase(canvas, part):
         limit = int(view.shape[1] * 0.2)
         dx = trim(across)
         view = view[:, dx:view.shape[1] - trim(across[::-1])]
-    for _ in range(2):
+    for step in range(3):  # 배지는 두 번까지 안으로 좁힌다
         height, width = view.shape[:2]
         distance = np.abs(view - background_of(view)).sum(axis=2)
         contrast = (distance > max(45, distance.max() * 0.3)).astype(np.uint8)
@@ -291,7 +299,8 @@ def erase(canvas, part):
         badge = next((i for i in inside if stats[i][2] > width * 0.6 and stats[i][3] > height * 0.5
                       and stats[i][4] > stats[i][2] * stats[i][3] * 0.5), None)
         # 배지는 안에 글자 구멍이 있다. 구멍 없는 덩어리는 글자 획이다
-        if badge is None or not has_holes(labels == badge):
+        # 마지막에는 좁히지 않는다. 좁히고 끝내면 그림과 계산 결과의 크기가 어긋난다
+        if step == 2 or badge is None or not has_holes(labels == badge):
             break
         x, y, w, h = map(int, stats[badge][:4])
         dx, dy = dx + x + 2, dy + y + 2
@@ -374,7 +383,8 @@ def render_info(image, lines, source, target, terms):
 
     canvas = np.array(image)
     erased = []
-    for line in lines:
+    for i, line in enumerate(lines):
+        report(80 + 19 * i // len(lines), "글자를 지우고 다시 쓰는 중…")
         if line["translated"] == line["text"]:
             continue
         line["found"] = [erase(canvas, part) for part in line["parts"]]
@@ -556,7 +566,9 @@ def process(data, source, target):
             done[text] = prepared  # 용어집만으로 다 번역됨
         else:
             waiting.append((text, prepared))
-    for chunk in chunks(waiting):
+    groups = list(chunks(waiting))
+    for i, chunk in enumerate(groups):
+        report(65 + 15 * i // len(groups), "번역하는 중…", 65 + 15 * (i + 1) // len(groups))
         try:
             done.update(zip([t for t, _ in chunk], translate_lines([p for _, p in chunk], source, target)))
         except Exception as e:  # 한 묶음이 실패해도 나머지는 보여주고, 화면에 실패 수를 알린다
@@ -598,7 +610,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") in HOSTS and self.path in ("/", "/ping"):
             idle = 0
             if self.path == "/ping":
-                return self.reply(200, {})
+                return self.reply(200, progress)
         if self.headers.get("Host") in HOSTS and self.path == "/":
             return self.reply(200, (HERE / "index.html").read_bytes(), "text/html")
         self.reply(404, {"error": "not found"})
@@ -626,7 +638,11 @@ class Handler(BaseHTTPRequestHandler):
             q = dict(urllib.parse.parse_qsl(url.query))
             if q.get("source") not in SOURCES or q.get("target") not in TARGETS:
                 raise ValueError("지원하지 않는 언어")
-            self.reply(200, process(data, q["source"], q["target"]))
+            try:
+                result = process(data, q["source"], q["target"])
+            finally:
+                report()  # 다음 번역이 이전의 99%에서 시작하지 않게
+            self.reply(200, result)
         except Exception as e:
             self.reply(400, {"error": str(e)})
 
@@ -704,6 +720,10 @@ def check():
     pixels[24:36, 35:45] = 255
     erase(pixels, {"x": 24, "y": 15, "w": 52, "h": 29})
     assert pixels[30, 40][1] < 150 and tuple(pixels[30, 10]) == (250, 250, 250) and pixels[30, 75][1] < 150
+    pixels = np.full((60, 200, 3), (250, 246, 230), np.uint8)  # 배지 안에 배지가 겹쳐도 오류 없이 지운다
+    pixels[6:54, 8:192], pixels[11:49, 22:178] = (60, 90, 200), (240, 200, 60)
+    pixels[13:47, 28:63], pixels[13:47, 69:156] = (60, 90, 200), (250, 246, 230)  # 안팎 배지의 구멍
+    erase(pixels, {"x": 8, "y": 6, "w": 184, "h": 48})
     assert "HELLO" in " ".join(l["text"] for l in ocr(png.getvalue(), "ko")[0])  # 한국어 모델도 받아지게
     print("OK")
 

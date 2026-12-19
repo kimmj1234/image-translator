@@ -4,7 +4,14 @@ import { PaddleOCR } from '@paddleocr/paddleocr-js';
 const python = new Worker('./py-worker.js');
 const calls = new Map();
 let next = 0;
+let progress = {};
+const step = (percent, stage, next = percent) => progress = { percent, stage, next };
 python.onmessage = ({ data }) => {
+  if (typeof data === 'string') { // 파이썬이 보내는 진행 상태. 앞 단계(읽기)는 여기서 이미 표시했다
+    const [percent, stage, next] = JSON.parse(data);
+    if (percent >= 65) step(percent, stage, next);
+    return;
+  }
   const [done, fail] = calls.get(data.id);
   calls.delete(data.id);
   data.error ? fail(new Error(data.error)) : done(data.result);
@@ -14,7 +21,6 @@ const ask = (message, transfer) => new Promise((done, fail) => {
   python.postMessage({ ...message, id: next, glossary: localStorage.getItem('glossary') || '{}' }, transfer);
 });
 
-const say = text => document.getElementById('status').textContent = text;
 const engines = {};
 function engine(source) {
   const korean = source === 'ko';
@@ -50,14 +56,17 @@ function cover(page, boxes, scale) {
 }
 
 async function translate(file, source, target) {
-  say('준비하는 중… 처음 한 번은 글자 인식 파일(수십 MB)을 받아서 오래 걸립니다.');
-  const [ocr] = await Promise.all([engine(source), ask({ type: 'load' })]);
+  const label = '필요한 파일을 받아 준비하는 중… (처음 한 번은 수십 MB라 오래 걸립니다)';
+  step(1, label, 12);
+  let ready = 0;
+  const tick = promise => promise.then(value => { step(++ready * 12, label, 25); return value; });
+  const [ocr] = await Promise.all([tick(engine(source)), tick(ask({ type: 'load' }))]);
   const image = await createImageBitmap(file);
   // app.py 의 ocr() 과 같은 크기, 같은 순서로 두 번 읽는다
   const scales = Math.max(image.width, image.height) < 2500 ? [1.5, 1] : [1];
   const found = [], known = [];
   for (const [i, scale] of scales.entries()) {
-    say(`글자를 읽는 중… (${i + 1}/${scales.length})`);
+    step(25 + i * 20, `글자를 읽는 중… (${i + 1}/${scales.length})`, 45 + i * 20);
     const page = scaled(image, scale);
     cover(page, known, scale); // 이미 읽은 줄을 가려 두 번째 읽기를 빠르게 한다 (app.py 와 같다)
     const [result] = await ocr.predict(page, {
@@ -67,7 +76,7 @@ async function translate(file, source, target) {
     found.push(result.items.map(item => [item.text, item.poly]));
     known.push(...found[i].map(([, poly]) => poly.map(([x, y]) => [x / scale, y / scale])));
   }
-  say('번역하는 중…');
+  step(65, '번역하는 중…', 80);
   // 화면에 그리는 픽셀과 지우는 픽셀이 같도록 브라우저가 푼 그림을 PNG 로 넘긴다
   const blob = await new Promise(done => scaled(image, 1).toBlob(done, 'image/png'));
   const png = await blob.arrayBuffer();
@@ -79,14 +88,18 @@ const reply = (status, body) => new Response(body, { status, headers: { 'Content
 window.fetch = async (input, options) => {
   const url = new URL(input, location.href);
   try {
-    if (input === '/ping') return reply(200, '{}');
-    if (input.startsWith?.('/translate'))
-      return reply(200, await translate(options.body, url.searchParams.get('source'), url.searchParams.get('target')));
+    if (input === '/ping') return reply(200, JSON.stringify(progress));
+    if (input.startsWith?.('/translate')) {
+      const result = await translate(options.body, url.searchParams.get('source'), url.searchParams.get('target'));
+      progress = {};
+      return reply(200, result);
+    }
     if (input === '/glossary') {
       localStorage.setItem('glossary', await ask({ type: 'glossary', item: options.body }));
       return reply(200, '{}');
     }
   } catch (error) {
+    progress = {};
     console.error(error);
     return reply(400, JSON.stringify({ error: error.message }));
   }
