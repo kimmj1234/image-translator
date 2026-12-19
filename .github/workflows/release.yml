@@ -12,6 +12,7 @@ env:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       PYTHONUTF8: "1"
     steps:
@@ -23,12 +24,13 @@ jobs:
       - run: python app.py --check
       - run: Set-Content version.txt $env:VERSION
       - run: >
-          pyinstaller --onefile --name ImageTranslator
+          pyinstaller --onefile --noconsole --name ImageTranslator
           --add-data "index.html;." --add-data "terms.json;." --add-data "version.txt;."
           --collect-all rapidocr app.py
       - name: exe 가 실제로 동작하는지 확인
         run: |
           $p = Start-Process dist\ImageTranslator.exe -ArgumentList "--check" -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode) { Get-Content "$env:APPDATA\ImageTranslator\log.txt" }
           exit $p.ExitCode
       - uses: actions/upload-artifact@v4
         with:

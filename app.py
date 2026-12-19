@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,6 +34,7 @@ MAX_BYTES = 30 * 1024 * 1024
 lock = threading.Lock()
 ocr_lock = threading.Lock()
 engines = {}
+idle = 0  # 화면에서 소식이 없던 10초의 횟수
 
 
 def version():
@@ -43,6 +45,22 @@ def version():
 def newer(latest, current):
     parts = lambda v: [int(x) for x in v.lstrip("v").split(".")]
     return parts(latest) > parts(current)
+
+
+def alert(text):
+    print(text)
+    if FROZEN and sys.platform == "win32":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, text, "이미지 번역기", 0x40)
+
+
+def quit_when_closed(server):
+    """화면(브라우저 탭)이 3분 동안 조용하면 끈다. 잠자기 시간은 세지 않도록 횟수로 잰다."""
+    global idle
+    while idle < 18:
+        time.sleep(10)
+        idle += 1
+    server.shutdown()
 
 
 def update(release_port):
@@ -63,7 +81,9 @@ def update(release_port):
         if not newer(release["tag_name"], version()):
             return
         asset = next(a for a in release["assets"] if a["name"] == EXE_NAME)
-        print(f"새 버전 {release['tag_name']} 을(를) 받는 중…")
+        # 창이 없는 프로그램이라, 받는 동안 아무 일도 없는 것처럼 보이지 않게 알린다
+        threading.Thread(target=alert, args=(f"새 버전 {release['tag_name']} 을(를) 받는 중입니다.\n"
+                                             "끝나면 자동으로 열립니다.",), daemon=True).start()
         with urllib.request.urlopen(asset["browser_download_url"], timeout=60) as res:
             data = res.read()
         if asset["digest"] != "sha256:" + hashlib.sha256(data).hexdigest():
@@ -79,8 +99,7 @@ def update(release_port):
         print(f"업데이트하지 못해 현재 버전으로 실행합니다: {e}")
         return
     release_port()
-    subprocess.Popen([str(exe), *sys.argv[1:]], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
-                     creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    subprocess.Popen([str(exe), *sys.argv[1:]], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
     sys.exit()
 
 
@@ -114,7 +133,7 @@ def overlaps(a, b):
 
 def ocr(data, source):
     """줄 단위 글자와 위치(원본 픽셀, 왼쪽 위 기준)를 읽고 회전을 바로잡은 이미지와 함께 돌려준다."""
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageDraw, ImageOps
 
     # 브라우저처럼 회전 정보를 적용하고, 투명한 부분은 흰색으로 채운다
     opened = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGBA")
@@ -125,6 +144,13 @@ def ocr(data, source):
     # 한 크기에서 통째로 놓치는 줄이 있어, 원본 크기로 한 번 더 읽어 빠진 줄만 더한다
     for scale in dict.fromkeys((scale, 1)):
         large = image.resize((round(width * scale), round(height * scale)), Image.LANCZOS) if scale != 1 else image
+        if lines:  # 이미 읽은 줄은 바탕색으로 가려서, 다시 읽는 시간을 없앤다
+            large = large.copy()
+            cover = ImageDraw.Draw(large)
+            for l in lines:
+                left, top = l["x"] * scale, l["y"] * scale
+                corner = large.getpixel((max(0, int(left) - 1), max(0, int(top) - 1)))
+                cover.rectangle((left, top, left + l["w"] * scale, top + l["h"] * scale), fill=corner)
         with ocr_lock:
             result = engine(source)(large)
         if result.txts is None:
@@ -171,13 +197,16 @@ def background_of(view):
     terms = np.stack([np.ones(height * width), xs.ravel(), ys.ravel()], axis=1)
     colors = view.reshape(-1, 3).astype(float)
     # 가장 많은 픽셀이 들어맞는 면이 바탕이다. 점 3개로 만든 후보 중에서 고른다 (시드 고정)
-    plane = np.broadcast_to(np.median(colors, axis=0), colors.shape)
-    best = (np.abs(colors - plane).sum(axis=1) < 30).sum()
-    for pick in np.random.default_rng(0).integers(0, len(colors), (120, 3)):
-        candidate = terms @ np.linalg.lstsq(terms[pick], colors[pick], rcond=None)[0]
-        count = (np.abs(colors - candidate).sum(axis=1) < 30).sum()
-        if count > best:
-            best, plane = count, candidate
+    # 후보 비교는 일부 픽셀로 한꺼번에 한다 (전부 비교하면 글자 지우기가 몇 초씩 걸린다)
+    step = max(1, len(colors) // 1200) | 1
+    some, seen = terms[::step], colors[::step]
+    picks = np.random.default_rng(0).integers(0, len(colors), (120, 3))
+    slopes = np.linalg.pinv(terms[picks]) @ colors[picks]
+    counts = (np.abs(some @ slopes - seen).sum(axis=2) < 30).sum(axis=1)
+    middle = np.median(colors, axis=0)
+    plane = np.broadcast_to(middle, colors.shape)
+    if counts.max() > (np.abs(seen - middle).sum(axis=1) < 30).sum():
+        plane = terms @ slopes[counts.argmax()]
     for _ in range(2):
         inliers = np.abs(colors - plane).sum(axis=1) < 45
         if inliers.sum() >= 10:
@@ -515,6 +544,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        global idle
+        if self.headers.get("Host") in HOSTS and self.path in ("/", "/ping"):
+            idle = 0
+            if self.path == "/ping":
+                return self.reply(200, {})
         if self.headers.get("Host") in HOSTS and self.path == "/":
             return self.reply(200, (HERE / "index.html").read_bytes(), "text/html")
         self.reply(404, {"error": "not found"})
@@ -531,6 +565,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= MAX_BYTES:
                 raise ValueError("이미지는 30MB 이하만 가능합니다")
             data = self.rfile.read(size)
+            global idle
+            idle = 0
             if url.path == "/glossary":
                 item = json.loads(data)
                 if item["target"] not in TARGETS:
@@ -614,23 +650,31 @@ def running():
 
 
 def main():
+    if sys.stdout is None:  # 창 없이 실행하면 출력할 곳이 없다. 문제를 찾을 수 있게 파일에 남긴다
+        GLOSSARY.parent.mkdir(parents=True, exist_ok=True)
+        sys.stdout = sys.stderr = open(GLOSSARY.parent / "log.txt", "w", encoding="utf-8", buffering=1)
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="replace")
     if "--check" in sys.argv:
-        return check()
+        try:
+            return check()
+        except Exception:  # 그냥 두면 창 없는 exe 는 오류 창을 띄우고 멈춰 있는다
+            traceback.print_exc()
+            sys.exit(1)
     try:
         server = Server(("127.0.0.1", PORT), Handler)
     except OSError as e:
         if running():  # 이미 실행 중이면 그 화면만 연다
             webbrowser.open(URL)
         else:
-            print(f"{PORT}번 포트를 사용할 수 없어 시작하지 못했습니다: {e}")
-            input("Enter 를 누르면 닫힙니다.")
+            alert(f"{PORT}번 포트를 사용할 수 없어 시작하지 못했습니다: {e}")
         return
     update(server.server_close)  # 실행 중인 다른 창이 없을 때만 exe 를 바꾼다
-    print(f"이미지 번역기 {version()}  {URL}\n이 창을 닫으면 프로그램이 끝납니다.")
+    print(f"이미지 번역기 {version()}  {URL}")
     if "--no-open" not in sys.argv:
         webbrowser.open(URL)
+    if "--no-open" not in sys.argv:
+        threading.Thread(target=quit_when_closed, args=(server,), daemon=True).start()
     server.serve_forever()
 
 
