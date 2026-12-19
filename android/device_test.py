@@ -87,6 +87,8 @@ result = evaluate(socket, f"""(async () => {{
 result["seconds"] = round(time.time() - started, 1)
 print(json.dumps(result, ensure_ascii=False, indent=1))
 assert "줄 인식" in result["status"], result["status"]
+texts = [text for text, _ in result["lines"]]
+assert texts.count("夢幻") == 3, f"배지와 숫자가 나뉘지 않았습니다: {texts}"
 evaluate(socket, "document.getElementById('save').click()")
 status = evaluate(socket, "document.getElementById('status').textContent")
 print(status)

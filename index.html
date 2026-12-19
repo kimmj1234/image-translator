@@ -108,15 +108,15 @@ if (android) {
     run();
   };
 }
-// 폰의 사진 형식(WEBP, 회전 정보 등)에 상관없이 읽히도록 화면에 보이는 그대로를 JPEG 로 보낸다
-const jpeg = image => new Promise(done => {
+// 폰의 사진 형식(WEBP, 회전 정보 등)에 상관없이 읽히도록 화면에 보이는 그대로를 PNG 로 만든다
+const png = image => new Promise(done => {
   const c = document.createElement('canvas'), g = c.getContext('2d');
   c.width = image.naturalWidth;
   c.height = image.naturalHeight;
   g.fillStyle = '#fff';
   g.fillRect(0, 0, c.width, c.height);
   g.drawImage(image, 0, 0);
-  c.toBlob(done, 'image/jpeg', 0.95);
+  c.toBlob(done, 'image/png');
 });
 
 const setFont = size => ctx.font = `700 ${size}px "Malgun Gothic", system-ui, sans-serif`;
@@ -245,8 +245,14 @@ async function run() {
     next.src = URL.createObjectURL(file);
     await next.decode();
     const to = $('target').value;
+    // 폰: 화면에 그리는 그림과 서버가 지우는 그림의 픽셀이 같아야 얼룩이 안 생긴다. 같은 PNG 를 양쪽에 쓴다
+    const body = android ? await png(next) : file;
+    if (android) {
+      next.src = URL.createObjectURL(body);
+      await next.decode();
+    }
     const res = await fetch(`/translate?source=${$('source').value}&target=${to}`,
-      { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: android ? await jpeg(next) : file });
+      { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body });
     const out = await res.json();
     if (!res.ok) throw new Error(out.error);
     img = next;

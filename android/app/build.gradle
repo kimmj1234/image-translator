@@ -15,6 +15,19 @@ android {
         // 배포는 arm64 만. 에뮬레이터 시험 때는 -Pabi=x86_64
         ndk { abiFilters((project.findProperty("abi") ?: "arm64-v8a") as String) }
     }
+    // 배포용 서명 키는 저장소에 없다. 빌드 서버가 비밀값에서 꺼내 준다
+    signingConfigs {
+        release {
+            if (System.getenv("KEYSTORE_FILE")) {
+                storeFile file(System.getenv("KEYSTORE_FILE"))
+                storePassword System.getenv("KEYSTORE_PASSWORD")
+                keyAlias "release"
+                keyPassword System.getenv("KEYSTORE_PASSWORD")
+                storeType "pkcs12"
+            }
+        }
+    }
+    buildTypes { release { signingConfig signingConfigs.release } }
     buildFeatures { buildConfig true }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
