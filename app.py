@@ -474,6 +474,9 @@ def translate_lines(texts, source, target):
     out = translate("\n".join(texts), source, target).split("\n")
     if len(out) != len(texts):  # 줄 수가 달라지면 짝이 어긋나므로 한 줄씩 보낸다
         return [translate(t, source, target) for t in texts]
+    # 묶어서 보내면 몇 줄은 일본어 그대로 돌아올 때가 있다. 그런 줄만 따로 다시 보낸다
+    if target != "ja":
+        out = [translate(t, source, target) if re.search("[ぁ-ゖァ-ヺ]", o) else o for t, o in zip(texts, out)]
     return [line.strip() for line in out]
 
 
@@ -615,6 +618,10 @@ def check():
     sentence = {"グレンマートで1日20こまで": "하루 20개"}
     assert lookup("グレンマートで1日20ニまで", sentence) == "하루 20개"
     assert lookup("グレンマートで1日30こまで", sentence) is None
+    global translate
+    real, translate = translate, lambda text, *_: "가\nトマト" if "\n" in text else "토마토"
+    assert translate_lines(["a", "トマト"], "ja", "ko") == ["가", "토마토"]
+    translate = real
     with tempfile.TemporaryDirectory() as d:
         GLOSSARY = Path(d) / "sub" / "g.json"
         remember("ko", "夢幻", "내 번역")
