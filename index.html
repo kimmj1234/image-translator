@@ -70,6 +70,7 @@
     <span class="spacer"></span>
     <label><input type="checkbox" id="original"> 원본 보기</label>
     <label class="btn" for="file">이미지 열기</label>
+    <button id="paste" hidden>붙여넣기</button>
     <button id="save" class="primary" disabled>PNG 저장</button>
   </div>
   <div id="status" role="status"></div>
@@ -93,6 +94,30 @@
 const $ = id => document.getElementById(id);
 const ctx = $('canvas').getContext('2d', { willReadFrequently: true });
 let file, img, lines = [], target;
+
+const android = window.Android; // 안드로이드 앱 안에서만 있다
+if (android) {
+  $('paste').hidden = false;
+  document.querySelector('.drop b').textContent = '눌러서 사진을 고르세요';
+  document.querySelector('.drop span:not(.icon)').textContent = '복사한 이미지는 위의 붙여넣기를 누르세요';
+  $('paste').onclick = async () => {
+    const url = android.clipboard();
+    if (!url) return $('status').textContent = '복사된 이미지가 없습니다.';
+    if ($('go').disabled) return;
+    file = new File([await (await fetch(url)).blob()], 'clipboard.png');
+    run();
+  };
+}
+// 폰의 사진 형식(WEBP, 회전 정보 등)에 상관없이 읽히도록 화면에 보이는 그대로를 JPEG 로 보낸다
+const jpeg = image => new Promise(done => {
+  const c = document.createElement('canvas'), g = c.getContext('2d');
+  c.width = image.naturalWidth;
+  c.height = image.naturalHeight;
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(image, 0, 0);
+  c.toBlob(done, 'image/jpeg', 0.95);
+});
 
 const setFont = size => ctx.font = `700 ${size}px "Malgun Gothic", system-ui, sans-serif`;
 
@@ -221,7 +246,7 @@ async function run() {
     await next.decode();
     const to = $('target').value;
     const res = await fetch(`/translate?source=${$('source').value}&target=${to}`,
-      { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+      { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: android ? await jpeg(next) : file });
     const out = await res.json();
     if (!res.ok) throw new Error(out.error);
     img = next;
@@ -246,12 +271,17 @@ $('file').onchange = e => {
 };
 $('go').onclick = run;
 $('original').onchange = draw;
-$('save').onclick = () => $('canvas').toBlob(blob => {
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = file.name.replace(/\.\w+$/, '') + `_${target}.png`;
-  a.click();
-});
+$('save').onclick = () => {
+  const name = file.name.replace(/\.\w+$/, '') + `_${target}.png`;
+  if (android) return $('status').textContent = android.save($('canvas').toDataURL('image/png'), name)
+    ? '갤러리(Pictures/ImageTranslator)에 저장했습니다.' : '저장하지 못했습니다.';
+  $('canvas').toBlob(blob => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+  });
+};
 // 클립보드에 이미지가 있을 때만 가로챈다. 입력칸의 글자 붙여넣기는 그대로 둔다
 document.onpaste = e => {
   const image = [...e.clipboardData.files].find(f => f.type.startsWith('image/'));

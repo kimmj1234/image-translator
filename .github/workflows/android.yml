@@ -1,0 +1,44 @@
+# 안드로이드 앱을 빌드하고 에뮬레이터에서 실제로 번역해 본다. 배포는 하지 않는다.
+name: android
+on:
+  push:
+    branches: [android]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - run: cp app.py index.html terms.json android/app/src/main/python/
+      - run: gradle -p android assembleDebug -Pabi=x86_64
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+          pip install -q pillow websocket-client
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          script: |
+            adb install android/app/build/outputs/apk/debug/app-debug.apk
+            python android/device_test.py || (adb logcat -d -s AndroidRuntime:E python.stderr:W chromium:E | tail -80; exit 1)
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test
+          path: out/
