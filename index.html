@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>이미지 번역기</title>
+<style>
+  :root { --bg:#f4f5fb; --card:#fff; --line:#e3e5f0; --text:#1d1f2e; --sub:#6b6f85; --accent:#5b5bd6; --soft:#eeeefc; --shadow:0 1px 2px #1d1f2e0d, 0 8px 24px #1d1f2e0f; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111218; --card:#1a1c25; --line:#2c2f3d; --text:#eceef7; --sub:#9a9eb5; --accent:#8b8bf5; --soft:#26274a; --shadow:none; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui, "Malgun Gothic", sans-serif; }
+  .wrap { max-width:1360px; margin:0 auto; padding:28px 24px 48px; }
+  header { display:flex; align-items:center; gap:12px; margin-bottom:20px; }
+  h1 { font-size:20px; margin:0; letter-spacing:-.02em; }
+  header p { margin:0; color:var(--sub); font-size:13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; box-shadow:var(--shadow); }
+  .bar { display:flex; flex-wrap:wrap; align-items:center; gap:10px 14px; padding:14px 16px; }
+  .bar label { display:flex; align-items:center; gap:6px; color:var(--sub); }
+  select, input[type=text], button, .btn { font:inherit; color:var(--text); background:var(--card); border:1px solid var(--line); border-radius:10px; padding:8px 12px; }
+  button, .btn { cursor:pointer; font-weight:600; transition:transform .12s, filter .12s; }
+  button:hover:not(:disabled), .btn:hover { filter:brightness(.96); }
+  button:active:not(:disabled) { transform:scale(.97); }
+  button:disabled { opacity:.45; cursor:default; }
+  .primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  :focus-visible, #file:focus-visible + .drop { outline:2px solid var(--accent); outline-offset:2px; }
+  .spacer { flex:1; }
+  #status { display:flex; align-items:center; gap:8px; margin:12px 4px; color:var(--sub); min-height:21px; }
+  body.busy #status::before { content:""; width:14px; height:14px; border-radius:50%; border:2px solid var(--line); border-top-color:var(--accent); animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  #file { position:absolute; opacity:0; width:1px; height:1px; }
+  .drop { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:6px; min-height:340px; border:2px dashed var(--line); border-radius:16px; background:var(--card); cursor:pointer; text-align:center; padding:24px; transition:border-color .15s, background .15s; }
+  .drop:hover, body.drag .drop { border-color:var(--accent); background:var(--soft); }
+  .drop b { font-size:17px; }
+  .drop span { color:var(--sub); }
+  .drop .icon { font-size:40px; line-height:1; color:var(--accent); }
+  main { display:none; grid-template-columns:minmax(0,3fr) minmax(320px,2fr); gap:16px; align-items:start; }
+  body.loaded main { display:grid; }
+  body.loaded .drop { display:none; }
+  body.drag main { outline:2px dashed var(--accent); outline-offset:6px; border-radius:16px; }
+  .view { padding:12px; }
+  canvas { display:block; width:100%; border-radius:8px; }
+  .side { display:flex; flex-direction:column; max-height:calc(100vh - 32px); position:sticky; top:16px; }
+  .side h2 { font-size:15px; margin:0; padding:14px 16px 2px; }
+  .side > p { margin:0; padding:0 16px 10px; color:var(--sub); font-size:12px; border-bottom:1px solid var(--line); }
+  #list { overflow:auto; padding:8px; }
+  .row { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr); gap:10px; align-items:center; padding:4px 8px; border-radius:10px; }
+  .row:focus-within { background:var(--soft); }
+  .row span { color:var(--sub); font-size:13px; overflow-wrap:anywhere; }
+  .row input { width:100%; padding:6px 10px; }
+  @media (max-width:860px) { main { grid-template-columns:1fr; } .side { position:static; max-height:60vh; } }
+  @media (prefers-reduced-motion:reduce) { * { animation-duration:2s !important; transition:none !important; } }
+</style>
+<div class="wrap">
+  <header>
+    <div><h1>이미지 번역기</h1><p>그림은 그대로, 글자만 같은 자리에서 바꿔 드립니다</p></div>
+  </header>
+  <div class="card bar">
+    <label>원문 <select id="source">
+      <option value="ja">일본어</option><option value="en">영어</option><option value="zh-CN">중국어(간체)</option>
+      <option value="zh-TW">중국어(번체)</option><option value="ko">한국어</option>
+    </select></label>
+    <span aria-hidden="true">→</span>
+    <label>번역 <select id="target">
+      <option value="ko">한국어</option><option value="en">영어</option><option value="ja">일본어</option>
+      <option value="zh-CN">중국어(간체)</option><option value="zh-TW">중국어(번체)</option><option value="es">스페인어</option>
+      <option value="fr">프랑스어</option><option value="de">독일어</option><option value="vi">베트남어</option><option value="th">태국어</option>
+    </select></label>
+    <button id="go" class="primary">번역</button>
+    <span class="spacer"></span>
+    <label><input type="checkbox" id="original"> 원본 보기</label>
+    <label class="btn" for="file">이미지 열기</label>
+    <button id="save" class="primary" disabled>PNG 저장</button>
+  </div>
+  <div id="status" role="status"></div>
+  <input type="file" id="file" accept="image/*" aria-label="번역할 이미지">
+  <label class="drop" for="file">
+    <span class="icon" aria-hidden="true">⇪</span>
+    <b>눌러서 파일을 고르거나, Ctrl+V로 붙여넣으세요</b>
+    <span>끌어다 놓아도 됩니다</span>
+    <span>PNG · JPG · WEBP, 30MB 이하</span>
+  </label>
+  <main>
+    <div class="card view"><canvas id="canvas" width="0" height="0" aria-label="번역 결과 이미지"></canvas></div>
+    <aside class="card side">
+      <h2>번역 다듬기</h2>
+      <p>고치면 바로 반영되고, 다음 이미지에도 같은 번역을 씁니다.</p>
+      <div id="list"></div>
+    </aside>
+  </main>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const ctx = $('canvas').getContext('2d', { willReadFrequently: true });
+let file, img, lines = [], target;
+
+const setFont = size => ctx.font = `700 ${size}px "Malgun Gothic", system-ui, sans-serif`;
+
+function paint() {
+  ctx.fillStyle = '#fff'; // 투명한 부분이 검게 칠해지지 않게
+  ctx.fillRect(0, 0, img.naturalWidth, img.naturalHeight);
+  ctx.drawImage(img, 0, 0);
+}
+
+// 글자를 지운 조각 그림을 불러오고 정렬을 정한다
+async function prepare() {
+  $('canvas').width = img.naturalWidth;
+  $('canvas').height = img.naturalHeight;
+  const boxed = lines.filter(l => l.boxes?.length);
+  await Promise.all(boxed.flatMap(l => l.boxes).map(b => {
+    b.image = new Image();
+    b.image.src = b.patch;
+    return b.image.decode();
+  }));
+  // 위아래로 붙어 있고 왼쪽 끝이 같은 줄은 왼쪽 정렬, 나머지는 가운데 정렬
+  for (const l of boxed) {
+    const a = l.boxes[0];
+    l.left = l.boxes.length > 1
+      ? l.boxes.every(b => Math.abs(b.x - a.x) < a.size * 0.8)
+      : boxed.some(o => {
+        const b = o.boxes[0];
+        return o !== l && Math.abs(b.x - a.x) < a.size * 0.25 && Math.abs(b.y - a.y) < a.size * 2.2 && Math.abs(b.w - a.w) > a.size * 0.5;
+      });
+  }
+}
+
+// 번역문을 원래 줄 수에 나눠 담는다. 넘치면 글자를 줄여 다시 담는다
+function wrap(text, boxes) {
+  if (boxes.length === 1) {
+    let size = boxes[0].size;
+    setFont(size);
+    const width = ctx.measureText(text).width;
+    // 한 글자짜리 원문(形 → 형태)은 한 글자만큼 더 써도 옆을 침범하지 않는다
+    const room = boxes[0].w < size * 2 ? boxes[0].w + size : boxes[0].w;
+    if (width > room) size *= room / width;
+    return { size, rows: [text] };
+  }
+  for (let size = Math.min(...boxes.map(b => b.size)); ; size *= 0.94) {
+    setFont(size);
+    const words = text.split(' ');
+    const rows = boxes.map(box => {
+      let row = '';
+      while (words.length && ctx.measureText(row ? `${row} ${words[0]}` : words[0]).width <= box.w)
+        row = row ? `${row} ${words.shift()}` : words.shift();
+      return row;
+    });
+    if (!words.length) return { size, rows };
+    if (size < 6) return { size, rows: rows.map((r, i) => i === rows.length - 1 ? `${r} ${words.join(' ')}` : r) };
+  }
+}
+
+// 강조색이 있는 부분은 나눠서 그 색으로 쓴다
+function write(text, x, y, color, marks) {
+  let at = 0;
+  const pieces = [];
+  for (const [word, accent] of marks || []) {
+    const i = text.indexOf(word, at);
+    if (i < 0) continue;
+    pieces.push([text.slice(at, i), color], [word, accent]);
+    at = i + word.length;
+  }
+  pieces.push([text.slice(at), color]);
+  for (const [piece, fill] of pieces) {
+    ctx.fillStyle = fill;
+    ctx.fillText(piece, x, y);
+    x += ctx.measureText(piece).width;
+  }
+}
+
+function draw() {
+  if (!img) return;
+  paint();
+  if ($('original').checked) return;
+  const changed = lines.filter(l => l.boxes?.length && l.translated !== l.text);
+  for (const l of changed) for (const b of l.boxes) ctx.drawImage(b.image, b.px, b.py);
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  for (const l of changed) {
+    const { size, rows } = wrap(l.translated, l.boxes);
+    setFont(size);
+    rows.forEach((row, i) => {
+      const b = l.boxes[i], width = ctx.measureText(row).width;
+      write(row, l.left ? b.x : b.mid - width / 2, b.y, l.boxes[0].fg, l.marks);
+    });
+  }
+}
+
+function list() {
+  $('list').replaceChildren(...lines.filter(l => l.translated !== l.text || l.edited).map(l => {
+    const row = document.createElement('label'), src = document.createElement('span'), input = document.createElement('input');
+    row.className = 'row';
+    src.textContent = l.text;
+    input.type = 'text';
+    input.value = l.translated;
+    input.oninput = () => { l.translated = input.value; draw(); };
+    input.onchange = async () => {
+      // 같은 원문은 함께 바꾸고, 다음 이미지를 위해 저장한다
+      for (const o of lines) if (o.text === l.text) { o.translated = input.value; o.edited = true; }
+      list(); draw();
+      const res = await fetch('/glossary', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target, text: l.text, translated: input.value }),
+      }).catch(() => null);
+      $('status').textContent = res?.ok ? `저장함: ${l.text} → ${input.value}` : '용어 저장 실패';
+    };
+    row.append(src, input);
+    return row;
+  }));
+}
+
+async function run() {
+  if ($('go').disabled) return;
+  if (!file) return $('status').textContent = '먼저 이미지를 고르세요.';
+  $('go').disabled = true;
+  $('save').disabled = true;
+  document.body.classList.add('busy');
+  $('status').textContent = '글자를 읽고 번역하는 중…';
+  try {
+    const next = new Image();
+    next.src = URL.createObjectURL(file);
+    await next.decode();
+    const to = $('target').value;
+    const res = await fetch(`/translate?source=${$('source').value}&target=${to}`,
+      { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error);
+    img = next;
+    target = to;
+    lines = out.lines;
+    await prepare(); list(); draw();
+    $('save').disabled = false;
+    document.body.classList.add('loaded');
+    $('status').textContent = `${lines.length}줄 인식` + (out.failed ? `, ${out.failed}건 번역 실패 (${out.error})` : '');
+  } catch (e) {
+    $('status').textContent = '실패: ' + e.message;
+  }
+  $('go').disabled = false;
+  $('save').disabled = !img;
+  document.body.classList.remove('busy');
+}
+
+$('file').onchange = e => {
+  const picked = e.target.files[0];
+  e.target.value = ''; // 같은 파일을 다시 고를 수 있게
+  if (picked && !$('go').disabled) { file = picked; run(); }
+};
+$('go').onclick = run;
+$('original').onchange = draw;
+$('save').onclick = () => $('canvas').toBlob(blob => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = file.name.replace(/\.\w+$/, '') + `_${target}.png`;
+  a.click();
+});
+// 클립보드에 이미지가 있을 때만 가로챈다. 입력칸의 글자 붙여넣기는 그대로 둔다
+document.onpaste = e => {
+  const image = [...e.clipboardData.files].find(f => f.type.startsWith('image/'));
+  if (!image || $('go').disabled) return;
+  e.preventDefault();
+  file = image;
+  run();
+};
+document.ondragover = e => { e.preventDefault(); document.body.classList.add('drag'); };
+document.ondragleave = e => { if (!e.relatedTarget) document.body.classList.remove('drag'); };
+document.ondrop = e => {
+  e.preventDefault();
+  document.body.classList.remove('drag');
+  if (e.dataTransfer.files[0] && !$('go').disabled) { file = e.dataTransfer.files[0]; run(); }
+};
+</script>
+</html>

@@ -1,0 +1,601 @@
+"""이미지 속 글자를 같은 위치에 번역해 넣는 로컬 웹 프로그램 (윈도우용)."""
+import base64
+import difflib
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import urllib.parse
+import urllib.request
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO = "kimmj1234/image-translator"  # 업데이트를 받아오는 GitHub 저장소
+EXE_NAME = "ImageTranslator.exe"
+FROZEN = getattr(sys, "frozen", False)
+HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # exe 안에 함께 묶인 파일 위치
+# 사용자가 고친 용어는 업데이트해도 남도록 프로그램 밖에 저장한다
+USER_DIR = Path(os.environ.get("APPDATA", Path.home())) / "ImageTranslator"
+GLOSSARY = USER_DIR / "glossary.json"
+PORT = 8765
+URL = f"http://127.0.0.1:{PORT}"
+HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+SOURCES = {"ja", "en", "zh-CN", "zh-TW", "ko"}
+TARGETS = {"ko", "en", "ja", "zh-CN", "zh-TW", "es", "fr", "de", "vi", "th"}
+MAX_BYTES = 30 * 1024 * 1024
+lock = threading.Lock()
+ocr_lock = threading.Lock()
+engines = {}
+
+
+def version():
+    file = HERE / "version.txt"  # 빌드할 때 만들어진다. 없으면 개발 중
+    return file.read_text("utf-8-sig").strip() if file.exists() else "0.0.0"
+
+
+def newer(latest, current):
+    parts = lambda v: [int(x) for x in v.lstrip("v").split(".")]
+    return parts(latest) > parts(current)
+
+
+def update(release_port):
+    """새 버전이 있으면 받아서 exe 를 바꾸고 다시 실행한다. 실패하면 지금 버전으로 계속한다."""
+    if not FROZEN:
+        return
+    exe = Path(sys.executable)
+    old, new = exe.with_suffix(".old"), exe.with_suffix(".new")
+    try:
+        old.unlink(missing_ok=True)
+    except OSError:
+        pass  # 이전 실행이 아직 끝나는 중. 다음 실행 때 지운다
+    try:
+        request = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                         headers={"User-Agent": "ImageTranslator"})
+        with urllib.request.urlopen(request, timeout=5) as res:
+            release = json.load(res)
+        if not newer(release["tag_name"], version()):
+            return
+        asset = next(a for a in release["assets"] if a["name"] == EXE_NAME)
+        print(f"새 버전 {release['tag_name']} 을(를) 받는 중…")
+        with urllib.request.urlopen(asset["browser_download_url"], timeout=60) as res:
+            data = res.read()
+        if asset["digest"] != "sha256:" + hashlib.sha256(data).hexdigest():
+            raise ValueError("받은 파일이 손상되었습니다")
+        new.write_bytes(data)
+        exe.replace(old)  # 윈도우는 실행 중인 exe 를 덮어쓸 수 없지만 이름은 바꿀 수 있다
+        try:
+            new.rename(exe)
+        except OSError:
+            old.rename(exe)
+            raise
+    except Exception as e:
+        print(f"업데이트하지 못해 현재 버전으로 실행합니다: {e}")
+        return
+    release_port()
+    subprocess.Popen([str(exe), *sys.argv[1:]], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
+                     creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    sys.exit()
+
+
+def engine(source):
+    from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+
+    korean = source == "ko"
+    if korean not in engines:
+        params = {"Rec.ocr_version": OCRVersion.PPOCRV5, "Rec.model_type": ModelType.MOBILE}
+        if korean:
+            params["Rec.lang_type"] = LangRec.KOREAN
+        engines[korean] = RapidOCR(params=params)  # 기본 모델은 일본어·중국어·영어를 함께 읽는다
+    return engines[korean]
+
+
+def fix_misreads(text):
+    """인식 도구가 일본어에서 자주 헷갈리는 모양이 같은 글자를 바로잡는다."""
+    text = re.sub(r"(?<=[ァ-ヺ])0(?=[ァ-ヺー])", "ロ", text)
+    text = re.sub(r"(?<=[ァ-ヺ])一|一(?=ム)", "ー", text)  # 한자 '일'로 읽은 장음
+    text = re.sub(r"(?<=[ァ-ヺー])べ|べ(?=ル)", "ベ", text)
+    text = re.sub(r"(?<=\d)ス(?![ァ-ヺー])", "マス", text)  # 작은 'マ'를 놓친 것
+    text = re.sub(r"(?<=\d)ニ(?=まで)", "こ", text)
+    return text.replace("值", "値")
+
+
+def overlaps(a, b):
+    w = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
+    h = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
+    return w > 0 and h > 0 and w * h > 0.15 * min(a["w"] * a["h"], b["w"] * b["h"])
+
+
+def ocr(data, source):
+    """줄 단위 글자와 위치(원본 픽셀, 왼쪽 위 기준)를 읽고 회전을 바로잡은 이미지와 함께 돌려준다."""
+    from PIL import Image, ImageOps
+
+    # 브라우저처럼 회전 정보를 적용하고, 투명한 부분은 흰색으로 채운다
+    opened = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGBA")
+    image = Image.alpha_composite(Image.new("RGBA", opened.size, "white"), opened).convert("RGB")
+    width, height = image.size
+    scale = 1.5 if max(width, height) < 2500 else 1  # 작은 글씨는 키워서 읽는 편이 정확하다
+    lines = []
+    # 한 크기에서 통째로 놓치는 줄이 있어, 원본 크기로 한 번 더 읽어 빠진 줄만 더한다
+    for scale in dict.fromkeys((scale, 1)):
+        large = image.resize((round(width * scale), round(height * scale)), Image.LANCZOS) if scale != 1 else image
+        with ocr_lock:
+            result = engine(source)(large)
+        if result.txts is None:
+            continue
+        known = list(lines)
+        for box, text in zip(result.boxes, result.txts):
+            xs, ys = [float(p[0]) / scale for p in box], [float(p[1]) / scale for p in box]
+            # 색 점이나 제목 앞 막대를 글자로 읽은 것은 뺀다 (그림은 그대로 남는다)
+            text = re.sub(r"^[Ⅰ」|｜●•◐]\s*", "", fix_misreads(text.strip()))
+            line = {"text": text, "x": min(xs), "y": min(ys), "w": max(xs) - min(xs), "h": max(ys) - min(ys)}
+            if not any(overlaps(line, other) for other in known):
+                lines.append(line)
+    lines.sort(key=lambda l: (l["y"], l["x"]))
+    return lines, image
+
+
+def is_marker(x, w, h, area, color, others, line_height):
+    """글자 앞의 색 점(●)이나 세로 막대인지. 이런 장식은 지우지 않는다."""
+    import numpy as np
+
+    if x > line_height * 0.8 or max(color) - min(color) < 60 or np.abs(color - others).sum() < 90:
+        return False
+    fill = area / (w * h)
+    dot = line_height * 0.25 < w < line_height * 0.75 and abs(int(w) - int(h)) <= max(2, w * 0.25) and 0.65 < fill < 0.93
+    bar = w < line_height * 0.45 and h > line_height * 0.55 and h > w * 2 and fill > 0.75
+    return dot or bar
+
+
+def has_holes(shape):
+    import cv2
+    import numpy as np
+
+    contours, _ = cv2.findContours(shape.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    filled = cv2.drawContours(np.zeros(shape.shape, np.uint8), contours, -1, 1, cv2.FILLED)
+    return filled.sum() - shape.sum() > shape.sum() * 0.04
+
+
+def background_of(view):
+    """글자를 뺀 바탕색을 가로·세로로 서서히 변하는 면으로 맞춘다 (그라데이션 배지 대응)."""
+    import numpy as np
+
+    height, width = view.shape[:2]
+    ys, xs = np.mgrid[0:height, 0:width]
+    terms = np.stack([np.ones(height * width), xs.ravel(), ys.ravel()], axis=1)
+    colors = view.reshape(-1, 3).astype(float)
+    # 가장 많은 픽셀이 들어맞는 면이 바탕이다. 점 3개로 만든 후보 중에서 고른다 (시드 고정)
+    plane = np.broadcast_to(np.median(colors, axis=0), colors.shape)
+    best = (np.abs(colors - plane).sum(axis=1) < 30).sum()
+    for pick in np.random.default_rng(0).integers(0, len(colors), (120, 3)):
+        candidate = terms @ np.linalg.lstsq(terms[pick], colors[pick], rcond=None)[0]
+        count = (np.abs(colors - candidate).sum(axis=1) < 30).sum()
+        if count > best:
+            best, plane = count, candidate
+    for _ in range(2):
+        inliers = np.abs(colors - plane).sum(axis=1) < 45
+        if inliers.sum() >= 10:
+            plane = terms @ np.linalg.lstsq(terms[inliers], colors[inliers], rcond=None)[0]
+    return plane.reshape(view.shape)
+
+
+def erase(canvas, part):
+    """상자 안의 글자 픽셀만 골라 주변 색으로 메운다. 배지 테두리처럼 상자 밖으로 이어진 것은 남긴다."""
+    import cv2
+    import numpy as np
+
+    pad = max(3, round(part["h"] * 0.12))
+    left, top = max(0, int(part["x"]) - pad), max(0, int(part["y"]) - pad)
+    right = min(canvas.shape[1], int(part["x"] + part["w"]) + pad + 1)
+    bottom = min(canvas.shape[0], int(part["y"] + part["h"]) + pad + 1)
+    crop = canvas[top:bottom, left:right].copy()
+    dx = dy = 0
+    view = crop
+    # 상자가 색 배지보다 위아래로 크면 바깥 띠가 섞인다. 모서리 색과 가운데 색이 다를 때만 띠를 잘라낸다
+    middle = np.median(view.reshape(-1, 3), axis=0)
+    corners = np.median(view[[0, 0, -1, -1], [0, -1, 0, -1]], axis=0)
+    if np.abs(middle - corners).sum() > 60:
+        outer = (np.abs(view.astype(int) - corners).sum(axis=2) <= 45).mean(axis=1)  # 줄마다 바깥색 비율
+        limit = int(view.shape[0] * 0.35)
+        trim = lambda r: next((i for i in range(limit) if r[i] <= 0.85), limit)
+        dy = trim(outer)
+        view = view[dy:view.shape[0] - trim(outer[::-1])]
+        across = (np.abs(view.astype(int) - corners).sum(axis=2) <= 45).mean(axis=0)  # 칸마다 바깥색 비율
+        limit = int(view.shape[1] * 0.2)
+        dx = trim(across)
+        view = view[:, dx:view.shape[1] - trim(across[::-1])]
+    for _ in range(2):
+        height, width = view.shape[:2]
+        distance = np.abs(view - background_of(view)).sum(axis=2)
+        contrast = (distance > max(45, distance.max() * 0.3)).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(contrast, 8)
+        inside = [i for i in range(1, count)
+                  if stats[i][0] > 0 and stats[i][1] > 0
+                  and stats[i][0] + stats[i][2] < width and stats[i][1] + stats[i][3] < height]
+        # 상자 안에 통째로 든 색 배지는 글자가 아니다. 배지 안으로 좁혀 다시 찾는다
+        badge = next((i for i in inside if stats[i][2] > width * 0.6 and stats[i][3] > height * 0.5
+                      and stats[i][4] > stats[i][2] * stats[i][3] * 0.5), None)
+        # 배지는 안에 글자 구멍이 있다. 구멍 없는 덩어리는 글자 획이다
+        if badge is None or not has_holes(labels == badge):
+            break
+        x, y, w, h = map(int, stats[badge][:4])
+        dx, dy = dx + x + 2, dy + y + 2
+        view = view[y + 2:y + h - 2, x + 2:x + w - 2]
+    keep = np.zeros_like(contrast)
+    if inside:
+        first = min(inside, key=lambda i: stats[i][0])
+        rest = np.isin(labels, [i for i in inside if i != first])
+        if rest.any():
+            x, _, w, h, area = stats[first]
+            if is_marker(x + dx - pad, w, h, area, np.median(view[labels == first], axis=0),
+                         np.median(view[rest], axis=0), part["h"]):
+                inside.remove(first)
+        keep[np.isin(labels, inside)] = 1
+    if not keep.any():  # 글자를 가려내지 못하면 상자 가운데의 대비 픽셀을 지운다
+        keep[pad:height - pad, pad:width - pad] = contrast[pad:height - pad, pad:width - pad]
+    if not keep.any():
+        return None
+    ys, xs = np.nonzero(keep)
+    ink = (keep == 1) & (distance > distance[keep == 1].max() * 0.6)
+    grow = max(2, round(part["h"] / 14))
+    mask = cv2.dilate(keep, np.ones((3, 3), np.uint8), iterations=grow)
+    # 글자 가장자리의 옅은 번짐도 지운다. 테두리 같은 진한 그림(contrast)은 건드리지 않는다
+    near = cv2.dilate(keep, np.ones((3, 3), np.uint8), iterations=grow + 3)
+    if not (dx or dy or (near & contrast & (1 - keep)).any()):  # 배지·테두리가 가까우면 바깥색이 번진다
+        mask |= near & (distance > 8).astype(np.uint8)
+    pixels = view.copy()
+    canvas[top + dy:top + dy + height, left + dx:left + dx + width] = cv2.inpaint(pixels, mask, 3, cv2.INPAINT_TELEA)
+    return {"crop": (left, top, right, bottom), "origin": left + dx, "pixels": pixels, "ink": ink,
+            "x0": left + dx + int(xs.min()), "x1": left + dx + int(xs.max()) + 1,
+            "y0": top + dy + int(ys.min()), "y1": top + dy + int(ys.max()) + 1}
+
+
+def accents(text, found):
+    """한 줄 안에서 색이 다른 부분(제목의 강조어, 초록색 숫자 등)을 찾는다."""
+    import numpy as np
+
+    left = found["origin"]
+    weights = [1 if ord(c) > 0x2E7F else 0.55 for c in text]
+    step = (found["x1"] - found["x0"]) / (sum(weights) or 1)
+    colors, x = [], found["x0"] - left
+    for weight in weights:
+        a, b = int(x + weight * step * 0.15), int(x + weight * step * 0.85) + 1
+        ink = found["ink"][:, a:b]
+        colors.append(np.median(found["pixels"][:, a:b][ink], axis=0) if ink.any() else None)
+        x += weight * step
+    known = [c for c in colors if c is not None]
+    if not known:
+        return None, []
+    # 가장 많은 글자와 비슷한 색을 기본색으로 본다
+    base = max(known, key=lambda c: sum(w for o, w in zip(colors, weights) if o is not None and np.abs(o - c).sum() < 90))
+    runs, run, color = [], "", None
+    for char, c in zip(text + "\0", colors + [None]):
+        different = c is not None and np.abs(c - base).sum() >= 110
+        if run and (not different or np.abs(c - color).sum() >= 110):
+            runs.append((run, color))
+            run = ""
+        if different:
+            color = c if not run else color
+            run += char
+    return base, runs
+
+
+def rgb(color):
+    return "rgb({}, {}, {})".format(*(int(v) for v in color))
+
+
+def render_info(image, lines, source, target, terms):
+    """번역할 줄의 글자를 지운 조각 그림과, 번역문을 놓을 위치·색을 만든다."""
+    import numpy as np
+    from PIL import Image
+
+    canvas = np.array(image)
+    erased = []
+    for line in lines:
+        if line["translated"] == line["text"]:
+            continue
+        line["found"] = [erase(canvas, part) for part in line["parts"]]
+        erased.append(line)
+    height, width = canvas.shape[:2]
+    for line in erased:
+        boxes = []
+        for part, found in zip(line["parts"], line.pop("found")):
+            if found is None:
+                continue
+            left, top, right, bottom = found["crop"]
+            png = io.BytesIO()
+            Image.fromarray(canvas[top:bottom, left:right]).save(png, "PNG")
+            ink = found["pixels"][found["ink"]]
+            boxes.append({
+                "patch": "data:image/png;base64," + base64.b64encode(png.getvalue()).decode(),
+                "px": left, "py": top,
+                "x": found["x0"], "y": (found["y0"] + found["y1"]) / 2,
+                "w": max(found["x1"], part["x"] + part["w"] - part["h"] * 0.1) - found["x0"],
+                "size": min(part["h"] * 0.85, (found["y1"] - found["y0"]) * 1.1),
+                "mid": (found["x0"] + found["x1"]) / 2,
+                "fg": rgb(np.median(ink if len(ink) else found["pixels"].reshape(-1, 3), axis=0)),
+            })
+            if len(line["parts"]) == 1:
+                base, runs = accents(line["text"], found)
+                marks = []
+                for word, color in runs:
+                    shown = lookup(word, terms) or (word if not needs_translation(word, source) else None)
+                    if shown is None and len(word) > 1:
+                        try:
+                            shown = translate(word, source, target)
+                        except Exception:  # 강조색만 빠지고 번역은 그대로 보인다
+                            shown = None
+                    if shown and shown != line["translated"] and shown in line["translated"]:
+                        marks.append([shown, rgb(color)])
+                if marks:
+                    line["marks"] = marks
+                    boxes[-1]["fg"] = rgb(base)
+        line["boxes"] = boxes
+
+
+def continues(a, b):
+    """b 가 a 에서 줄바꿈된 같은 문장인지 본다 (일본어·중국어)."""
+    h = max(a["h"], b["h"])
+    gap = b["y"] - a["y"] - a["h"]
+    aligned = abs(a["x"] - b["x"]) < h * 0.8 or abs(a["x"] + a["w"] / 2 - b["x"] - b["w"] / 2) < h * 0.8
+    return (abs(a["h"] - b["h"]) < h * 0.13 and -0.4 * h < gap < 0.45 * h and aligned
+            and len(a["text"]) >= 9 and a["w"] >= b["w"] * 0.85 and not a["text"].endswith(("。", "！", "？"))
+            and not re.match(r".{0,2}[：:]|[※・]", b["text"])
+            and all(re.search(r"[぀-ヿ一-鿿]", t) for t in (a["text"], b["text"])))
+
+
+def paragraphs(lines, source):
+    """줄바꿈된 문장은 하나로 합쳐 번역해야 뜻이 맞는다. parts 는 원래 줄의 위치."""
+    groups = []
+    for line in sorted(lines, key=lambda l: l["y"]):
+        for group in groups:
+            if source in ("ja", "zh-CN", "zh-TW") and continues(group[-1], line):
+                group.append(line)
+                break
+        else:
+            groups.append([line])
+    return [{"text": "".join(l["text"] for l in g), "parts": g} for g in groups]
+
+
+def needs_translation(text, source):
+    """숫자, 주소, 기호뿐인 줄은 원본 그대로 둔다."""
+    if source in ("ja", "zh-CN", "zh-TW", "ko"):
+        return any(c.isalpha() and ord(c) >= 0x1100 for c in text)
+    return any(c.isalpha() for c in text) and "://" not in text
+
+
+def apply_terms(text, terms):
+    """문장 속 용어를 용어집의 번역으로 먼저 바꾼다. 긴 용어가 우선."""
+    for term in sorted(terms, key=len, reverse=True):
+        if len(term) < 2 or term not in text:  # 한 글자 용어는 줄 전체가 같을 때만 쓴다
+            continue
+        pattern = re.escape(term)
+        if re.fullmatch(r"[ァ-ヺー]+", term):  # 'マス'가 'マスター' 속에서 바뀌지 않게
+            pattern = rf"(?<![ァ-ヺー]){pattern}(?![ァ-ヺー])"
+        if re.match(r"[A-Za-z]", term):
+            pattern = "(?<![A-Za-z])" + pattern
+        if re.search(r"[A-Za-z]$", term):
+            pattern += "(?![A-Za-z])"
+        text = re.sub(pattern, lambda _: terms[term], text)
+    return text
+
+
+# 게임 화면의 히라가나 말투는 번역기가 자주 틀려서, 뜻이 같은 한자 표기로 바꿔 보낸다
+JA_PLAIN = {"たがいちがい": "交互", "ならべる": "並べる", "ちがう": "違う", "まわり": "周り", "のこり": "残り",
+            "かわりに": "代わりに", "実る": "結実する"}
+
+
+def lookup(text, terms):
+    """용어집에서 찾는다. 긴 가타카나 이름은 한두 글자 잘못 읽어도 찾아 준다."""
+    if text in terms:
+        return terms[text]
+    if re.fullmatch(r"[ァ-ヺー]{5,}", text):
+        close = difflib.get_close_matches(text, terms, 1, 0.75)
+        if close:
+            return terms[close[0]]
+    return None
+
+
+def translate(text, source, target):
+    # shortcut: 키 없는 비공식 구글 번역. 막히거나 제한되면 정식 번역 API 로 교체.
+    query = urllib.parse.urlencode({"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text})
+    with urllib.request.urlopen("https://translate.googleapis.com/translate_a/single?" + query, timeout=15) as res:
+        return "".join(part[0] for part in json.load(res)[0] if part[0])
+
+
+def read_json(path):
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text("utf-8-sig"))
+    except ValueError:  # 손상되었거나 다른 인코딩. 원본을 남겨 두고 새로 시작한다
+        backup = path.with_suffix(".broken")
+        path.replace(backup)
+        print(f"용어 파일을 읽을 수 없어 {backup} 로 옮겼습니다.")
+        return {}
+
+
+def load_terms(target):
+    """함께 배포한 게임 용어에 사용자가 고친 것을 덮어쓴다."""
+    return {**read_json(HERE / "terms.json").get(target, {}), **read_json(GLOSSARY).get(target, {})}
+
+
+def process(data, source, target):
+    found, image = ocr(data, source)
+    lines = paragraphs(found, source)
+    saved = load_terms(target)
+    found_terms = {l["text"]: lookup(l["text"], saved) for l in lines}
+    todo = {t for t, known in found_terms.items() if known is None and needs_translation(t, source)}
+    failed = []
+
+    def one(text):
+        try:
+            prepared = text
+            if source == "ja":
+                for spoken, plain in JA_PLAIN.items():
+                    prepared = prepared.replace(spoken, plain)
+            prepared = apply_terms(prepared, saved)
+            if source in ("ja", "zh-CN", "zh-TW") and not re.search(r"[぀-ヿ一-鿿]", prepared):
+                return text, prepared  # 용어집만으로 다 번역됨
+            return text, translate(prepared, source, target)
+        except Exception as e:  # 한 줄이 실패해도 나머지는 보여주고, 화면에 실패 수를 알린다
+            failed.append(f"{type(e).__name__}: {e}")
+            return text, text
+
+    with ThreadPoolExecutor(8) as pool:
+        done = dict(pool.map(one, todo))
+    for line in lines:
+        known = found_terms[line["text"]]
+        line["translated"] = known if known is not None else done.get(line["text"], line["text"])
+    render_info(image, lines, source, target, saved)
+    for line in lines:
+        del line["parts"]
+    return {"lines": lines, "failed": len(failed), "error": failed[0] if failed else ""}
+
+
+def remember(target, source_text, translated):
+    with lock:
+        glossary = read_json(GLOSSARY)
+        glossary.setdefault(target, {})[source_text] = translated
+        GLOSSARY.parent.mkdir(parents=True, exist_ok=True)
+        tmp = GLOSSARY.with_suffix(".tmp")
+        tmp.write_text(json.dumps(glossary, ensure_ascii=False, indent=2), "utf-8")
+        tmp.replace(GLOSSARY)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, code, body, kind="application/json"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", kind + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.headers.get("Host") in HOSTS and self.path == "/":
+            return self.reply(200, (HERE / "index.html").read_bytes(), "text/html")
+        self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        url = urllib.parse.urlsplit(self.path)
+        kind = self.headers.get("Content-Type", "")
+        # 다른 웹사이트가 이 로컬 서버를 호출하지 못하게 Host 와 Content-Type 을 확인한다
+        expected = {"/translate": "application/octet-stream", "/glossary": "application/json"}
+        if self.headers.get("Host") not in HOSTS or expected.get(url.path) != kind:
+            return self.reply(403, {"error": "forbidden"})
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= MAX_BYTES:
+                raise ValueError("이미지는 30MB 이하만 가능합니다")
+            data = self.rfile.read(size)
+            if url.path == "/glossary":
+                item = json.loads(data)
+                if item["target"] not in TARGETS:
+                    raise ValueError("지원하지 않는 언어")
+                remember(item["target"], str(item["text"]), str(item["translated"]))
+                return self.reply(200, {})
+            q = dict(urllib.parse.parse_qsl(url.query))
+            if q.get("source") not in SOURCES or q.get("target") not in TARGETS:
+                raise ValueError("지원하지 않는 언어")
+            self.reply(200, process(data, q["source"], q["target"]))
+        except Exception as e:
+            self.reply(400, {"error": str(e)})
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = sys.platform != "win32"  # 윈도우에서 두 번 실행해도 포트가 겹치지 않게
+
+
+def check():
+    global GLOSSARY
+    import tempfile
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    assert needs_translation("夢幻", "ja") and needs_translation("2コイン", "ja")
+    assert not needs_translation("Lv.3", "ja") and not needs_translation("450〜540", "ja")
+    assert needs_translation("Hello", "en") and not needs_translation("12", "en")
+    assert newer("v1.0.10", "1.0.9") and not newer("v1.0.9", "1.0.9")
+    assert apply_terms("夢幻の王様作物", {"夢幻": "몽환", "王様作物": "왕 작물"}) == "몽환の왕 작물"
+    assert apply_terms("マスター 4マス", {"マス": "칸"}) == "マスター 4칸"
+    assert apply_terms("人形", {"形": "형태"}) == "人形"
+    assert apply_terms("Water or ice", {"or": "또는", "at": "에"}) == "Water 또는 ice"
+    row = lambda text, y, h=20: {"text": text, "x": 10, "y": y, "w": 200, "h": h}
+    merged = paragraphs([row("同じ作物をならべると大きな", 0), row("作物、ちがう作物をたがいち", 24)], "ja")
+    assert len(merged) == 1 and len(merged[0]["parts"]) == 2
+    assert len(paragraphs([row("大きな・変わった作物の見本", 0, 28), row("作物、ちがう作物をたがいち", 30)], "ja")) == 2
+    assert fix_misreads("ゲ一ムのレべル フ0スト") == "ゲームのレベル フロスト" and fix_misreads("一度に") == "一度に"
+    names = {"ネビュラパープル": "네뷸라 퍼플", "フロスト": "프로스트"}
+    assert lookup("ネビラパーブル", names) == "네뷸라 퍼플" and lookup("ブルーベリー", names) is None
+    with tempfile.TemporaryDirectory() as d:
+        GLOSSARY = Path(d) / "sub" / "g.json"
+        remember("ko", "夢幻", "내 번역")
+        assert load_terms("ko")["夢幻"] == "내 번역"
+    # 글자 인식 모델이 실제로 동작하는지 확인 (빌드할 때 모델도 이때 받아진다)
+    image = Image.new("RGB", (640, 160), "white")
+    ImageDraw.Draw(image).text((40, 40), "HELLO 123", fill="black", font=ImageFont.load_default(size=72))
+    png = io.BytesIO()
+    image.save(png, "PNG")
+    assert "HELLO" in " ".join(l["text"] for l in ocr(png.getvalue(), "en")[0])
+    # 글자만 지워지고 테두리는 남는지 확인
+    badge = Image.new("RGB", (200, 80), "white")
+    draw = ImageDraw.Draw(badge)
+    draw.rounded_rectangle((20, 15, 180, 65), 25, fill=(150, 90, 220))
+    draw.rectangle((70, 30, 130, 50), fill="white")
+    import numpy as np
+    pixels = np.array(badge)
+    erase(pixels, {"x": 60, "y": 25, "w": 80, "h": 30})
+    assert abs(int(pixels[40, 100][0]) - 150) < 20 and tuple(pixels[5, 5]) == (255, 255, 255)
+    pixels = np.array(badge)
+    erase(pixels, {"x": 20, "y": 14, "w": 160, "h": 52})  # 상자가 배지보다 커도 배지는 남는다
+    assert abs(int(pixels[40, 100][0]) - 150) < 20 and abs(int(pixels[20, 100][0]) - 150) < 20
+    # 그라데이션 배지가 상자보다 낮아도 흰 글자만 지운다
+    ramp = np.tile(np.linspace(150, 250, 60)[None, :, None], (26, 1, 3)).astype(np.uint8)
+    ramp[..., 1] = 110
+    pixels = np.full((60, 100, 3), 250, np.uint8)
+    pixels[17:43, 20:80] = ramp
+    pixels[24:36, 35:45] = 255
+    erase(pixels, {"x": 24, "y": 15, "w": 52, "h": 29})
+    assert pixels[30, 40][1] < 150 and tuple(pixels[30, 10]) == (250, 250, 250) and pixels[30, 75][1] < 150
+    assert "HELLO" in " ".join(l["text"] for l in ocr(png.getvalue(), "ko")[0])  # 한국어 모델도 받아지게
+    print("OK")
+
+
+def running():
+    try:
+        with urllib.request.urlopen(URL, timeout=2) as res:
+            return "<title>이미지 번역기</title>".encode() in res.read()
+    except OSError:
+        return False
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")
+    if "--check" in sys.argv:
+        return check()
+    try:
+        server = Server(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        if running():  # 이미 실행 중이면 그 화면만 연다
+            webbrowser.open(URL)
+        else:
+            print(f"{PORT}번 포트를 사용할 수 없어 시작하지 못했습니다: {e}")
+            input("Enter 를 누르면 닫힙니다.")
+        return
+    update(server.server_close)  # 실행 중인 다른 창이 없을 때만 exe 를 바꾼다
+    print(f"이미지 번역기 {version()}  {URL}\n이 창을 닫으면 프로그램이 끝납니다.")
+    if "--no-open" not in sys.argv:
+        webbrowser.open(URL)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

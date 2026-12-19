@@ -1,0 +1,33 @@
+# main 에 올리면 윈도우 exe 를 만들어 새 버전으로 배포한다. 사용자의 프로그램은 실행할 때 이것을 받아간다.
+name: release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      VERSION: 1.0.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyinstaller
+      - run: python app.py --check
+      - run: Set-Content version.txt $env:VERSION
+      - run: >
+          pyinstaller --onefile --name ImageTranslator
+          --add-data "index.html;." --add-data "terms.json;." --add-data "version.txt;."
+          --collect-all rapidocr app.py
+      - name: exe 가 실제로 동작하는지 확인
+        run: |
+          $p = Start-Process dist\ImageTranslator.exe -ArgumentList "--check" -NoNewWindow -Wait -PassThru
+          exit $p.ExitCode
+      - run: gh release create "v$env:VERSION" dist/ImageTranslator.exe --title "v$env:VERSION" --generate-notes --target $env:GITHUB_SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
