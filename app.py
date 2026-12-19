@@ -108,7 +108,11 @@ def engine(source):
 
     korean = source == "ko"
     if korean not in engines:
-        params = {"Rec.ocr_version": OCRVersion.PPOCRV5, "Rec.model_type": ModelType.MOBILE}
+        # max_side_len: 기본값(2000)은 키운 그림을 다시 줄여서 작은 글씨를 놓친다
+        params = {"Rec.ocr_version": OCRVersion.PPOCRV5, "Rec.model_type": ModelType.MOBILE,
+                  "Global.max_side_len": 4000,
+                  # 뒤집힌 글자 판별은 끈다. 'トマト' 를 거꾸로 된 글자로 착각해 통째로 버린다
+                  "Global.use_cls": False}
         if korean:
             params["Rec.lang_type"] = LangRec.KOREAN
         engines[korean] = RapidOCR(params=params)  # 기본 모델은 일본어·중국어·영어를 함께 읽는다
@@ -122,13 +126,45 @@ def fix_misreads(text):
     text = re.sub(r"(?<=[ァ-ヺー])べ|べ(?=ル)", "ベ", text)
     text = re.sub(r"(?<=\d)ス(?![ァ-ヺー])", "マス", text)  # 작은 'マ'를 놓친 것
     text = re.sub(r"(?<=\d)ニ(?=まで)", "こ", text)
-    return text.replace("值", "値")
+    return text.replace("值", "値").replace("ー覧", "一覧")
 
 
 def overlaps(a, b):
     w = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
     h = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
     return w > 0 and h > 0 and w * h > 0.15 * min(a["w"] * a["h"], b["w"] * b["h"])
+
+
+# '赤×4 225', '夢幻 150' 처럼 이름표와 가격이 한 줄로 읽힌 것
+PRICE = re.compile(r"^(.*(?:[×✕xX]\s*\d|夢幻))\s*([1-9]\d{2})$")
+
+
+def split_price(pixels, line):
+    """이름표와 가격 사이의 빈틈에서 줄을 나눈다. 가격은 원본 그대로 남고, 이름표만 번역된다."""
+    import numpy as np
+
+    match = PRICE.match(line["text"])
+    if not match:
+        return [line]
+    left, top = max(0, int(line["x"])), max(0, int(line["y"]))
+    width, height = line["w"], line["h"]
+    crop = pixels[top:top + int(height) + 1, left:left + int(width) + 1].astype(int)
+    edge = np.median(np.concatenate([crop[0], crop[-1]]), axis=0)
+    empty = (np.abs(crop - edge).sum(axis=2) > 90).sum(axis=0) == 0
+    gaps, start = [], None
+    for i, blank in enumerate(empty):
+        if blank and start is None:
+            start = i
+        elif not blank and start is not None:
+            # 가격 세 자리 바로 앞. 왼쪽 가장자리 여백은 빈틈이 아니다
+            if start >= height / 2 and width - 3 * height < (start + i) / 2 < width - height:
+                gaps.append((i - start, start, i))
+            start = None
+    if not gaps:
+        return [line]
+    _, start, end = max(gaps)
+    return [{**line, "text": match[1], "w": left + start - line["x"]},
+            {**line, "text": match[2], "x": left + end, "w": line["x"] + width - left - end}]
 
 
 def ocr(data, source):
@@ -159,10 +195,14 @@ def ocr(data, source):
         for box, text in zip(result.boxes, result.txts):
             xs, ys = [float(p[0]) / scale for p in box], [float(p[1]) / scale for p in box]
             # 색 점이나 제목 앞 막대를 글자로 읽은 것은 뺀다 (그림은 그대로 남는다)
-            text = re.sub(r"^[Ⅰ」|｜●•◐]\s*", "", fix_misreads(text.strip()))
+            text = re.sub(r"^[Ⅰ」』|｜●•◐]\s*", "", fix_misreads(text.strip()))
             line = {"text": text, "x": min(xs), "y": min(ys), "w": max(xs) - min(xs), "h": max(ys) - min(ys)}
             if not any(overlaps(line, other) for other in known):
                 lines.append(line)
+    import numpy as np
+
+    pixels = np.array(image)
+    lines = [part for line in lines for part in split_price(pixels, line)]
     lines.sort(key=lambda l: (l["y"], l["x"]))
     return lines, image
 
@@ -384,6 +424,7 @@ def continues(a, b):
     return (abs(a["h"] - b["h"]) < h * 0.13 and -0.4 * h < gap < 0.45 * h and aligned
             and len(a["text"]) >= 9 and a["w"] >= b["w"] * 0.85 and not a["text"].endswith(("。", "！", "？"))
             and not re.match(r".{0,2}[：:]|[※・]", b["text"])
+            and not any(re.search(r"[×✕]\s*\d", t) for t in (a["text"], b["text"]))  # 색·개수 표는 문장이 아니다
             and all(re.search(r"[぀-ヿ一-鿿]", t) for t in (a["text"], b["text"])))
 
 
@@ -433,13 +474,14 @@ def lookup(text, terms):
     if text in terms:
         return terms[text]
     if re.fullmatch(r"[ァ-ヺー]{5,}", text):
-        close = difflib.get_close_matches(text, terms, 1, 0.75)
+        close = difflib.get_close_matches(text, terms, 1, 0.7)
         if close:
             return terms[close[0]]
     # 검수해 둔 긴 문장은 글자를 몇 개 잘못 읽어도 찾는다. 숫자가 다르면 다른 뜻이라 쓰지 않는다
     if len(text) >= 10:
         for close in difflib.get_close_matches(text, [t for t in terms if len(t) >= 10], 3, 0.85):
-            if re.findall(r"\d+", close) == re.findall(r"\d+", text):
+            # 길이가 많이 다르면 제목의 일부처럼 다른 글이다
+            if abs(len(close) - len(text)) <= max(1, len(text) * 0.08) and re.findall(r"\d+", close) == re.findall(r"\d+", text):
                 return terms[close]
     return None
 
@@ -618,10 +660,20 @@ def check():
     sentence = {"グレンマートで1日20こまで": "하루 20개"}
     assert lookup("グレンマートで1日20ニまで", sentence) == "하루 20개"
     assert lookup("グレンマートで1日30こまで", sentence) is None
+    import numpy as np
+    label = np.full((30, 140, 3), 250, np.uint8)
+    label[8:22, 10:60] = label[8:22, 80:130] = 0  # 이름표, 빈틈, 가격
+    left, price = split_price(label, {"text": "赤×4 225", "x": 0, "y": 0, "w": 139, "h": 29})
+    assert left["text"] == "赤×4" and price["text"] == "225" and left["w"] == 60 and price["x"] == 80
+    narrow = np.full((30, 90, 3), 250, np.uint8)
+    narrow[8:22, 6:42] = narrow[8:22, 50:84] = 0  # 상자가 좁아 왼쪽 여백도 가격 앞 범위에 든다
+    assert split_price(narrow, {"text": "夢幻150", "x": 0, "y": 0, "w": 89, "h": 29})[0]["w"] == 42
+    assert lookup("キンディーク", {"キャンディーピンク": "캔디 핑크"}) == "캔디 핑크"
     global translate
     real, translate = translate, lambda text, *_: "가\nトマト" if "\n" in text else "토마토"
     assert translate_lines(["a", "トマト"], "ja", "ko") == ["가", "토마토"]
     translate = real
+    assert lookup("レインボーの王様作物", {"レインボーの王様作物一覧": "목록"}) is None
     with tempfile.TemporaryDirectory() as d:
         GLOSSARY = Path(d) / "sub" / "g.json"
         remember("ko", "夢幻", "내 번역")
