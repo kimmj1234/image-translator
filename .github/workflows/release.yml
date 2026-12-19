@@ -3,6 +3,7 @@ name: release
 on:
   push:
     branches: [main]
+    paths-ignore: ['web/**', '.github/workflows/pages.yml', '.gitignore', 'README.md']
 permissions:
   contents: read
 concurrency: release

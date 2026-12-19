@@ -2,6 +2,14 @@
 
 게임 이미지 속 글자를 같은 자리에 번역해 넣는 프로그램입니다.
 
+## 받기 / 쓰기
+
+- 웹 (설치 없음): https://kimmj1234.github.io/image-translator/
+- 안드로이드: https://github.com/kimmj1234/image-translator/releases/latest/download/ImageTranslator.apk
+  (설치할 때 "출처를 알 수 없는 앱"을 한 번 허용)
+- 윈도우 exe: https://github.com/kimmj1234/image-translator/releases/latest/download/ImageTranslator.exe
+  (서명이 없어 스마트 앱 컨트롤이 켜진 PC 에서는 차단됩니다. 그런 PC 는 웹 버전을 쓰세요)
+
 ## 사용하기
 
 1. [최신 버전](https://github.com/kimmj1234/image-translator/releases/latest)에서 `ImageTranslator.exe`를 받습니다.

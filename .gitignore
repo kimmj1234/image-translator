@@ -9,3 +9,8 @@ android/app/src/main/python/app.py
 android/app/src/main/python/index.html
 android/app/src/main/python/terms.json
 signing/
+web/node_modules/
+web/dist/
+web/index.html
+web/public/app.py
+web/public/terms.json
