@@ -18,7 +18,9 @@ def engine(source):
         found = json.loads(str(jclass("io.github.kimmj1234.imagetranslator.Ocr").read(png.getvalue(), source)))
         if not found:
             return SimpleNamespace(txts=None, boxes=None)
-        return SimpleNamespace(txts=[f[0] for f in found],
+        # 알약 모양 테두리를 닫는 낫표로 읽는 일이 있다
+        texts = [f[0].rstrip("」") if "「" not in f[0] else f[0] for f in found]
+        return SimpleNamespace(txts=texts,
                                boxes=[[(l, t), (r, t), (r, b), (l, b)] for _, l, t, r, b in found])
 
     return read

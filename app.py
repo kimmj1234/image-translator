@@ -9,10 +9,11 @@ import re
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -249,7 +250,15 @@ def erase(canvas, part):
     if not (dx or dy or (near & contrast & (1 - keep)).any()):  # 배지·테두리가 가까우면 바깥색이 번진다
         mask |= near & (distance > 8).astype(np.uint8)
     pixels = view.copy()
-    canvas[top + dy:top + dy + height, left + dx:left + dx + width] = cv2.inpaint(pixels, mask, 3, cv2.INPAINT_TELEA)
+    rest = view[mask == 0].astype(int)
+    color = np.median(rest, axis=0) if len(rest) else None
+    if color is not None and (np.abs(rest - color).sum(axis=1) < 12).mean() > 0.9:
+        # 평평한 바탕은 바탕색으로 칠한다. 주변에서 끌어와 채우면 압축 번짐 색이 섞여 얼룩이 된다
+        filled = pixels.copy()
+        filled[mask == 1] = color
+    else:
+        filled = cv2.inpaint(pixels, mask, 3, cv2.INPAINT_TELEA)
+    canvas[top + dy:top + dy + height, left + dx:left + dx + width] = filled
     return {"crop": (left, top, right, bottom), "origin": left + dx, "pixels": pixels, "ink": ink,
             "x0": left + dx + int(xs.min()), "x1": left + dx + int(xs.max()) + 1,
             "y0": top + dy + int(ys.min()), "y1": top + dy + int(ys.max()) + 1}
@@ -403,9 +412,35 @@ def lookup(text, terms):
 
 def translate(text, source, target):
     # shortcut: 키 없는 비공식 구글 번역. 막히거나 제한되면 정식 번역 API 로 교체.
-    query = urllib.parse.urlencode({"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text})
-    with urllib.request.urlopen("https://translate.googleapis.com/translate_a/single?" + query, timeout=15) as res:
-        return "".join(part[0] for part in json.load(res)[0] if part[0])
+    body = urllib.parse.urlencode({"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text}).encode()
+    for wait in (2, 5, None):
+        try:
+            with urllib.request.urlopen("https://translate.googleapis.com/translate_a/single", body, timeout=15) as res:
+                return "".join(part[0] for part in json.load(res)[0] if part[0])
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or wait is None:
+                raise
+            time.sleep(wait)
+
+
+def chunks(pairs, limit=1500):
+    """요청 수를 줄이려고 여러 줄을 한 번에 보낼 묶음으로 나눈다."""
+    group, size = [], 0
+    for pair in pairs:
+        if group and size + len(pair[1]) > limit:
+            yield group
+            group, size = [], 0
+        group.append(pair)
+        size += len(pair[1]) + 1
+    if group:
+        yield group
+
+
+def translate_lines(texts, source, target):
+    out = translate("\n".join(texts), source, target).split("\n")
+    if len(out) != len(texts):  # 줄 수가 달라지면 짝이 어긋나므로 한 줄씩 보낸다
+        return [translate(t, source, target) for t in texts]
+    return [line.strip() for line in out]
 
 
 def read_json(path):
@@ -431,31 +466,32 @@ def process(data, source, target):
     saved = load_terms(target)
     found_terms = {l["text"]: lookup(l["text"], saved) for l in lines}
     todo = {t for t, known in found_terms.items() if known is None and needs_translation(t, source)}
-    failed = []
-
-    def one(text):
+    done, waiting, errors, failed = {}, [], [], 0
+    for text in todo:
+        prepared = text.replace("\n", " ")
+        if source == "ja":
+            for spoken, plain in JA_PLAIN.items():
+                prepared = prepared.replace(spoken, plain)
+        prepared = apply_terms(prepared, saved)
+        if source in ("ja", "zh-CN", "zh-TW") and not re.search(r"[぀-ヿ一-鿿]", prepared):
+            done[text] = prepared  # 용어집만으로 다 번역됨
+        else:
+            waiting.append((text, prepared))
+    for chunk in chunks(waiting):
         try:
-            prepared = text
-            if source == "ja":
-                for spoken, plain in JA_PLAIN.items():
-                    prepared = prepared.replace(spoken, plain)
-            prepared = apply_terms(prepared, saved)
-            if source in ("ja", "zh-CN", "zh-TW") and not re.search(r"[぀-ヿ一-鿿]", prepared):
-                return text, prepared  # 용어집만으로 다 번역됨
-            return text, translate(prepared, source, target)
-        except Exception as e:  # 한 줄이 실패해도 나머지는 보여주고, 화면에 실패 수를 알린다
-            failed.append(f"{type(e).__name__}: {e}")
-            return text, text
+            done.update(zip([t for t, _ in chunk], translate_lines([p for _, p in chunk], source, target)))
+        except Exception as e:  # 한 묶음이 실패해도 나머지는 보여주고, 화면에 실패 수를 알린다
+            failed += len(chunk)
+            errors.append("번역 요청이 잠시 제한되었습니다. 1분 뒤 번역을 다시 눌러 주세요"
+                          if getattr(e, "code", None) == 429 else f"{type(e).__name__}: {e}")
 
-    with ThreadPoolExecutor(8) as pool:
-        done = dict(pool.map(one, todo))
     for line in lines:
         known = found_terms[line["text"]]
         line["translated"] = known if known is not None else done.get(line["text"], line["text"])
     render_info(image, lines, source, target, saved)
     for line in lines:
         del line["parts"]
-    return {"lines": lines, "failed": len(failed), "error": failed[0] if failed else ""}
+    return {"lines": lines, "failed": failed, "error": errors[0] if errors else ""}
 
 
 def remember(target, source_text, translated):
@@ -519,6 +555,7 @@ def check():
 
     from PIL import Image, ImageDraw, ImageFont
 
+    assert [len(g) for g in chunks([("", "a" * 700)] * 5)] == [2, 2, 1]
     assert needs_translation("夢幻", "ja") and needs_translation("2コイン", "ja")
     assert not needs_translation("Lv.3", "ja") and not needs_translation("450〜540", "ja")
     assert needs_translation("Hello", "en") and not needs_translation("12", "en")
